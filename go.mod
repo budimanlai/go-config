@@ -1,4 +1,4 @@
-module github.com/budimanlai/go-config
+module github.com/Volta-Global/go-config
 
 go 1.19
 

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/budimanlai/go-config"
+	"github.com/Volta-Global/go-config"
 )
 
 func TestDetailedPerformanceReport(t *testing.T) {

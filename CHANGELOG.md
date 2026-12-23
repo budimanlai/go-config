@@ -5,6 +5,13 @@ Semua perubahan penting dalam proyek ini akan didokumentasikan dalam file ini.
 Format berdasarkan [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 dan proyek ini mengikuti [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5] - 2026-12-23
+
+### 🔄 Diubah
+- Repository dipindahkan ke https://github.com/Volta-Global/go-config
+- Path module diganti dari `github.com/budimanlai/go-config` menjadi `github.com/Volta-Global/go-config`
+- Untuk upgrade, ganti import path dan jalankan `go get github.com/Volta-Global/go-config@v0.0.5`
+
 ## [0.0.4] - 2025-07-15
 
 ### 🚀 Fitur Utama

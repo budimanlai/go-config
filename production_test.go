@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/budimanlai/go-config"
+	"github.com/Volta-Global/go-config"
 	"github.com/stretchr/testify/assert"
 )
 
