@@ -143,6 +143,8 @@ Catatan perilaku hot reload:
 - Event beruntun di-*debounce* (±100ms) menjadi satu reload.
 - Reload bersifat atomik: jika file gagal di-parse (JSON rusak, file kosong/terhapus sementara), konfigurasi lama tetap dipakai dan error diteruskan ke `SetOnError` (atau `log` jika tidak di-set).
 - Callback `SetOnReload` dijalankan asynchronous, **tidak pernah paralel**, dan reload beruntun dapat digabung menjadi satu pemanggilan yang selalu melihat state terbaru.
+- Setelah `Close()`, tidak ada callback `SetOnReload` baru yang dijalankan sampai `Open()` dipanggil lagi. Callback boleh memanggil `Open`/`Reload`/`Close`.
+- Untuk file config berupa symlink, direktori target symlink ikut dipantau dan symlink diperiksa ulang tiap detik (fallback untuk macOS/kqueue).
 
 ### 4. 📊 **Production Monitoring**
 
@@ -303,7 +305,7 @@ Aturan parser INI:
 - Nama section dan key boleh berisi huruf, angka, `_`, `-`, dan `.`.
 - Nilai dalam tanda kutip ganda dipertahankan utuh, termasuk `#` atau `//` di dalamnya (`password = "abc #123"`).
 - Komentar inline (`# ...` atau `// ...` yang didahului spasi) dibuang untuk nilai tanpa kutip.
-- Direktif `include <path>` membaca file INI lain. Path relatif dicari relatif terhadap file yang meng-include (lalu working directory untuk kompatibilitas). File yang di-include **wajib berada di dalam direktori file INI utama** (setelah resolve symlink); traversal keluar direktori, siklus include, dan kedalaman lebih dari 10 level menghasilkan error.
+- Direktif `include <path>` membaca file INI lain. Path relatif dicari relatif terhadap file yang meng-include, lalu direktori target symlink-nya, lalu working directory (kompatibilitas). File yang di-include **wajib berada di dalam direktori file INI utama** atau, bila file utama adalah symlink, di direktori targetnya (dicek setelah resolve symlink). Traversal keluar direktori, siklus include, dan kedalaman lebih dari 10 level membuat `Open()` mengembalikan error; consumer yang memperlakukan error `Open()` sebagai fatal (mis. go-cli) akan gagal start.
 
 ### 🔧 JSON Format
 
