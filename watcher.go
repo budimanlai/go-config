@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -22,9 +23,24 @@ var watchDebounce int64 = int64(100 * time.Millisecond)
 // per file target per interval.
 var symlinkPollInterval int64 = int64(time.Second)
 
-// testHookBeforeErrorCallback (hanya di-set oleh test) dipanggil di goroutine watcher tepat
-// sebelum callback OnError dijalankan, untuk mereproduksi race Close vs callback.
+// testHookBeforeErrorCallback (hanya di-set oleh test) dipanggil di goroutine dispatcher
+// OnError tepat sebelum callback dijalankan, untuk mereproduksi race Close vs callback.
 var testHookBeforeErrorCallback atomic.Value
+
+// testHookWatchErr (hanya di-set oleh test) membuat pembuatan/pembaruan watcher gagal.
+var testHookWatchErr atomic.Value
+
+func injectedWatchErr() error {
+	if e, ok := testHookWatchErr.Load().(error); ok && e != nil && e != errNoInjectedWatchErr {
+		return e
+	}
+	return nil
+}
+
+var errNoInjectedWatchErr = errors.New("no injected watch error")
+
+// maxErrorQueue membatasi antrean error yang menunggu callback OnError.
+const maxErrorQueue = 64
 
 // fileWatcher memantau direktori induk dari file konfigurasi (bukan inode file),
 // sehingga atomic save (write tmp + rename), editor, maupun swap symlink
@@ -34,15 +50,18 @@ type fileWatcher struct {
 	done chan struct{}
 
 	mu       sync.Mutex
-	targets  map[string]string   // path absolut file target -> path hasil resolve symlink terakhir
-	linkDirs map[string]struct{} // direktori induk path target (wajib bisa di-watch)
-	dirs     map[string]struct{} // direktori yang sedang di-watch (linkDirs + direktori target symlink)
+	targets  map[string]string      // path absolut file target -> path hasil resolve symlink terakhir
+	linkDirs map[string]struct{}    // direktori induk path target (wajib bisa di-watch, atau fallback ke file)
+	watched  map[string]struct{}    // path yang sedang di-watch fsnotify (direktori, atau file sebagai fallback)
+	stats    map[string]os.FileInfo // stat terakhir tiap target (polling cadangan)
 
-	inCallback int32 // >0 saat goroutine watcher sedang menjalankan callback error user
-	stopped    int32 // 1 setelah Close; goroutine watcher tidak lagi menjalankan reload
+	stopped int32 // 1 setelah Close; goroutine watcher tidak lagi menjalankan reload
 }
 
 func newFileWatcher(files []string) (*fileWatcher, error) {
+	if err := injectedWatchErr(); err != nil {
+		return nil, err
+	}
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create file watcher: %w", err)
@@ -51,7 +70,8 @@ func newFileWatcher(files []string) (*fileWatcher, error) {
 		w:       w,
 		done:    make(chan struct{}),
 		targets: make(map[string]string),
-		dirs:    make(map[string]struct{}),
+		watched: make(map[string]struct{}),
+		stats:   make(map[string]os.FileInfo),
 	}
 	if err := fw.setTargets(files); err != nil {
 		w.Close()
@@ -60,12 +80,16 @@ func newFileWatcher(files []string) (*fileWatcher, error) {
 	return fw, nil
 }
 
-// setTargets mengganti daftar file yang dipantau dan menyesuaikan direktori yang di-watch.
+// setTargets mengganti daftar file yang dipantau dan menyesuaikan path yang di-watch.
 // Selain direktori induk path file, direktori target symlink juga di-watch sehingga
 // perubahan in-place pada file target symlink (pola symlink per file) tetap terdeteksi.
 func (fw *fileWatcher) setTargets(files []string) error {
+	if err := injectedWatchErr(); err != nil {
+		return err
+	}
 	targets := make(map[string]string, len(files))
 	linkDirs := make(map[string]struct{})
+	stats := make(map[string]os.FileInfo, len(files))
 	for _, f := range files {
 		abs, err := filepath.Abs(f)
 		if err != nil {
@@ -74,56 +98,101 @@ func (fw *fileWatcher) setTargets(files []string) error {
 		resolved, _ := filepath.EvalSymlinks(abs)
 		targets[abs] = resolved
 		linkDirs[filepath.Dir(abs)] = struct{}{}
+		if fi, err := os.Stat(abs); err == nil {
+			stats[abs] = fi
+		}
 	}
 
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
-	oldTargets, oldLinkDirs := fw.targets, fw.linkDirs
-	fw.targets, fw.linkDirs = targets, linkDirs
-	if err := fw.syncDirsLocked(); err != nil {
-		fw.targets, fw.linkDirs = oldTargets, oldLinkDirs
+	oldTargets, oldLinkDirs, oldStats := fw.targets, fw.linkDirs, fw.stats
+	fw.targets, fw.linkDirs, fw.stats = targets, linkDirs, stats
+	if err := fw.syncWatchesLocked(); err != nil {
+		fw.targets, fw.linkDirs, fw.stats = oldTargets, oldLinkDirs, oldStats
 		return err
 	}
 	return nil
 }
 
-// syncDirsLocked menyamakan direktori yang di-watch dengan linkDirs + direktori target symlink.
-// Gagal watch linkDirs adalah error; gagal watch direktori target symlink diabaikan (best effort).
+// syncWatchesLocked menyamakan path yang di-watch dengan linkDirs + direktori target symlink.
+//
+//   - Direktori dideduplikasi berdasarkan path kanonis: di macOS `/var/...` dan `/private/var/...`
+//     adalah direktori yang sama, dan kqueue akan membuka FD untuk setiap entri dua kali.
+//   - Jika direktori induk tidak bisa di-watch (mis. kqueue gagal karena ada symlink rusak di
+//     direktori itu, atau kehabisan FD), file target di direktori tersebut di-watch langsung
+//     sebagai fallback; perubahan yang tidak menghasilkan event tetap tertangkap polling stat.
+//   - Gagal watch direktori target symlink diabaikan (best effort).
+//
 // Caller memegang fw.mu.
-func (fw *fileWatcher) syncDirsLocked() error {
+func (fw *fileWatcher) syncWatchesLocked() error {
 	desired := make(map[string]struct{}, len(fw.linkDirs)+len(fw.targets))
+	canonical := make(map[string]struct{}, len(fw.linkDirs)+len(fw.targets))
+	var order []string
 	for d := range fw.linkDirs {
-		desired[d] = struct{}{}
-	}
-	for abs, resolved := range fw.targets {
-		if resolved != "" && resolved != abs {
-			desired[filepath.Dir(resolved)] = struct{}{}
+		canon := d
+		if c, err := filepath.EvalSymlinks(d); err == nil {
+			canon = c
 		}
+		if _, dup := canonical[canon]; dup {
+			continue
+		}
+		canonical[canon] = struct{}{}
+		desired[d] = struct{}{}
+		order = append(order, d)
+	}
+	for _, resolved := range fw.targets {
+		if resolved == "" {
+			continue
+		}
+		rd := filepath.Dir(resolved) // sudah kanonis (hasil EvalSymlinks)
+		if _, dup := canonical[rd]; dup {
+			continue
+		}
+		canonical[rd] = struct{}{}
+		desired[rd] = struct{}{}
+		order = append(order, rd)
 	}
 
 	var added []string
-	for d := range desired {
-		if _, ok := fw.dirs[d]; ok {
+	rollback := func() {
+		for _, a := range added {
+			_ = fw.w.Remove(a)
+		}
+	}
+	for _, d := range order {
+		if _, ok := fw.watched[d]; ok {
 			continue
 		}
-		if err := fw.w.Add(d); err != nil {
-			if _, required := fw.linkDirs[d]; required {
-				for _, a := range added {
-					_ = fw.w.Remove(a)
-				}
-				return fmt.Errorf("failed to watch directory %s: %w", d, err)
+		err := fw.w.Add(d)
+		if err == nil {
+			added = append(added, d)
+			continue
+		}
+		delete(desired, d)
+		if _, required := fw.linkDirs[d]; !required {
+			continue
+		}
+		// Fallback: watch file target di direktori ini secara langsung.
+		for abs := range fw.targets {
+			if filepath.Dir(abs) != d {
+				continue
 			}
-			delete(desired, d)
-			continue
+			if _, ok := fw.watched[abs]; !ok {
+				if ferr := fw.w.Add(abs); ferr != nil {
+					rollback()
+					return fmt.Errorf("failed to watch directory %s (%v) or file %s: %w", d, err, abs, ferr)
+				}
+				added = append(added, abs)
+			}
+			desired[abs] = struct{}{}
 		}
-		added = append(added, d)
 	}
-	for d := range fw.dirs {
-		if _, ok := desired[d]; !ok {
-			_ = fw.w.Remove(d)
+	for p := range fw.watched {
+		if _, ok := desired[p]; !ok {
+			_ = fw.w.Remove(p)
 		}
 	}
-	fw.dirs = desired
+	fw.watched = desired
 	return nil
 }
 
@@ -157,28 +226,50 @@ func (fw *fileWatcher) checkResolved() (changed bool, reload bool) {
 	return changed, reload
 }
 
-// resyncDirs menyinkronkan direktori yang di-watch. Dijalankan di goroutine terpisah:
+// checkStats membandingkan stat tiap target dengan stat terakhir (inode, ukuran, mtime).
+// Mengembalikan true jika ada target yang berubah dan masih ada (siap di-reload).
+func (fw *fileWatcher) checkStats() bool {
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	reload := false
+	for abs := range fw.targets {
+		prev := fw.stats[abs]
+		fi, err := os.Stat(abs)
+		if err != nil {
+			delete(fw.stats, abs)
+			continue
+		}
+		if prev == nil || !os.SameFile(prev, fi) || prev.Size() != fi.Size() || !prev.ModTime().Equal(fi.ModTime()) {
+			fw.stats[abs] = fi
+			reload = true
+		}
+	}
+	return reload
+}
+
+// refreshStats menyimpan stat terkini tiap target (dipanggil sebelum reload, sehingga
+// perubahan sesudahnya tetap terdeteksi polling).
+func (fw *fileWatcher) refreshStats() {
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	for abs := range fw.targets {
+		if fi, err := os.Stat(abs); err == nil {
+			fw.stats[abs] = fi
+		} else {
+			delete(fw.stats, abs)
+		}
+	}
+}
+
+// resyncWatches menyinkronkan path yang di-watch. Dijalankan di goroutine terpisah:
 // memanggil Add/Remove fsnotify dari goroutine yang membaca Events dapat deadlock.
-func (fw *fileWatcher) resyncDirs() {
+func (fw *fileWatcher) resyncWatches() {
 	fw.mu.Lock()
 	defer fw.mu.Unlock()
 	if atomic.LoadInt32(&fw.stopped) == 1 {
 		return
 	}
-	_ = fw.syncDirsLocked()
-}
-
-// startWatcherLocked membuat watcher baru. Caller memegang c.watchMu.
-func (c *Config) startWatcherLocked(files []string) error {
-	fw, err := newFileWatcher(files)
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	c.watcher = fw
-	c.mu.Unlock()
-	go c.runWatcher(fw)
-	return nil
+	_ = fw.syncWatchesLocked()
 }
 
 func (c *Config) runWatcher(fw *fileWatcher) {
@@ -198,14 +289,14 @@ func (c *Config) runWatcher(fw *fileWatcher) {
 	checkSymlinks := func() bool {
 		changed, reload := fw.checkResolved()
 		if changed {
-			go fw.resyncDirs()
+			go fw.resyncWatches()
 		}
 		return reload
 	}
 
 	defer func() {
 		if r := recover(); r != nil {
-			c.reportError(fw, fmt.Errorf("config watcher panic recovered: %v", r))
+			c.reportError(fmt.Errorf("config watcher panic recovered: %v", r))
 		}
 		if timer != nil {
 			timer.Stop()
@@ -243,7 +334,9 @@ func (c *Config) runWatcher(fw *fileWatcher) {
 				startTimer()
 			}
 		case <-poll.C:
-			if checkSymlinks() {
+			// Polling cadangan: swap symlink yang tidak menghasilkan event (kqueue), serta
+			// perubahan file saat hanya fallback watch per file yang aktif.
+			if checkSymlinks() || fw.checkStats() {
 				pendingReload = true
 				startTimer()
 			}
@@ -259,14 +352,15 @@ func (c *Config) runWatcher(fw *fileWatcher) {
 				continue
 			}
 			pendingReload = false
+			fw.refreshStats()
 			if err := c.safeReload(); err != nil {
-				c.reportError(fw, fmt.Errorf("config reload error: %w", err))
+				c.reportError(fmt.Errorf("config reload error: %w", err))
 			}
 		case err, ok := <-fw.w.Errors:
 			if !ok {
 				return
 			}
-			c.reportError(fw, fmt.Errorf("config watcher error: %w", err))
+			c.reportError(fmt.Errorf("config watcher error: %w", err))
 		}
 	}
 }
@@ -282,7 +376,11 @@ func (c *Config) safeReload() (err error) {
 }
 
 // reportError meneruskan error ke callback SetOnError jika ada, atau ke log standar.
-func (c *Config) reportError(fw *fileWatcher, err error) {
+// Callback TIDAK dijalankan di goroutine watcher (pembaca Events fsnotify), melainkan di
+// dispatcher serial terpisah, sehingga callback boleh memanggil Open/WatchAndReload/Close
+// tanpa memanggil Add/Remove fsnotify dari goroutine pembaca Events, dan Close selalu bisa
+// menunggu goroutine watcher selesai.
+func (c *Config) reportError(err error) {
 	c.mu.RLock()
 	fn := c.onError
 	c.mu.RUnlock()
@@ -290,25 +388,65 @@ func (c *Config) reportError(fw *fileWatcher, err error) {
 		log.Printf("go-config: %v", err)
 		return
 	}
-	if fw != nil {
+
+	c.errMu.Lock()
+	if len(c.errQueue) >= maxErrorQueue {
+		log.Printf("go-config: OnError queue full, dropping: %v", c.errQueue[0])
+		c.errQueue = c.errQueue[1:]
+	}
+	c.errQueue = append(c.errQueue, err)
+	if c.errRunning {
+		c.errMu.Unlock()
+		return
+	}
+	c.errRunning = true
+	c.errMu.Unlock()
+	go c.runErrorCallbacks()
+}
+
+func (c *Config) runErrorCallbacks() {
+	for {
+		c.errMu.Lock()
+		if len(c.errQueue) == 0 {
+			c.errRunning = false
+			c.errMu.Unlock()
+			return
+		}
+		err := c.errQueue[0]
+		c.errQueue = c.errQueue[1:]
+		c.errMu.Unlock()
+
+		c.cbMu.Lock()
+		closed := c.closed
+		c.cbMu.Unlock()
+		if closed {
+			continue // setelah Close tidak ada callback baru yang di-dispatch
+		}
+
+		c.mu.RLock()
+		fn := c.onError
+		c.mu.RUnlock()
+		if fn == nil {
+			log.Printf("go-config: %v", err)
+			continue
+		}
 		if h, ok := testHookBeforeErrorCallback.Load().(func()); ok && h != nil {
 			h()
 		}
-		atomic.AddInt32(&fw.inCallback, 1)
-		defer atomic.AddInt32(&fw.inCallback, -1)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("go-config: OnError callback panic recovered: %v", r)
+				}
+			}()
+			fn(err)
+		}()
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("go-config: OnError callback panic recovered: %v", r)
-		}
-	}()
-	fn(err)
 }
 
 // detachWatcherLocked melepas watcher aktif dari Config, menandainya berhenti, dan menutup
 // fsnotify. Caller memegang c.watchMu. Menunggu goroutine watcher dilakukan caller SETELAH
-// c.watchMu dilepas (lihat waitWatcher), sehingga callback yang sedang berjalan di goroutine
-// watcher tetap bisa memanggil Open/WatchAndReload/Close tanpa deadlock.
+// c.watchMu dilepas (lihat waitWatcher).
 func (c *Config) detachWatcherLocked() (*fileWatcher, error) {
 	c.mu.Lock()
 	fw := c.watcher
@@ -325,12 +463,11 @@ func (c *Config) detachWatcherLocked() (*fileWatcher, error) {
 	return fw, err
 }
 
-// waitWatcher menunggu goroutine watcher selesai. Tidak menunggu bila goroutine watcher sedang
-// menjalankan callback error user (mis. Close dipanggil dari dalam callback itu sendiri);
-// goroutine tersebut tetap berhenti tanpa reload lagi karena fw.stopped sudah di-set.
-// Caller tidak boleh memegang lock Config apa pun.
+// waitWatcher menunggu goroutine watcher selesai. Goroutine watcher tidak pernah menjalankan
+// callback user (OnReload dan OnError punya dispatcher sendiri), sehingga penantian ini selalu
+// selesai. Caller tidak boleh memegang lock Config apa pun.
 func waitWatcher(fw *fileWatcher) {
-	if fw == nil || atomic.LoadInt32(&fw.inCallback) != 0 {
+	if fw == nil {
 		return
 	}
 	<-fw.done
@@ -374,7 +511,7 @@ func (c *Config) runReloadCallbacks() {
 			func() {
 				defer func() {
 					if r := recover(); r != nil {
-						c.reportError(nil, fmt.Errorf("OnReload callback panic recovered: %v", r))
+						c.reportError(fmt.Errorf("OnReload callback panic recovered: %v", r))
 					}
 				}()
 				fn()

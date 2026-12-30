@@ -277,7 +277,8 @@ func convertLeaf(value string, node *typeNode) interface{} {
 			return v
 		}
 		return value
-	case reflect.Slice, reflect.Array, reflect.Map:
+	case reflect.Struct, reflect.Slice, reflect.Array, reflect.Map:
+		// "" = null JSON di dalam array (mis. [{"a":1}, null]) -> zero value / nil pointer.
 		if value == "" {
 			return nil
 		}
