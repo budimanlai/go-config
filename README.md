@@ -138,6 +138,12 @@ defer cfg.Close()
 // File akan di-monitor otomatis, callback dipanggil saat file berubah
 ```
 
+Catatan perilaku hot reload:
+- Watcher memantau **direktori** file config, sehingga atomic save (tulis file sementara lalu `rename`), editor seperti vim/VSCode, dan swap symlink (Kubernetes ConfigMap) tetap terdeteksi.
+- Event beruntun di-*debounce* (±100ms) menjadi satu reload.
+- Reload bersifat atomik: jika file gagal di-parse (JSON rusak, file kosong/terhapus sementara), konfigurasi lama tetap dipakai dan error diteruskan ke `SetOnError` (atau `log` jika tidak di-set).
+- Callback `SetOnReload` dijalankan asynchronous, **tidak pernah paralel**, dan reload beruntun dapat digabung menjadi satu pemanggilan yang selalu melihat state terbaru.
+
 ### 4. 📊 **Production Monitoring**
 
 ```go
@@ -246,6 +252,11 @@ cfg.SetOnReload(func() {
     // Your callback logic
 })
 
+// Terima error reload otomatis / watcher (default: log standar)
+cfg.SetOnError(func(err error) {
+    log.Printf("config: %v", err)
+})
+
 // Production monitoring
 stats := cfg.GetStats()
 
@@ -287,6 +298,12 @@ ssl = false
 1.port = 8081
 1.active = false
 ```
+
+Aturan parser INI:
+- Nama section dan key boleh berisi huruf, angka, `_`, `-`, dan `.`.
+- Nilai dalam tanda kutip ganda dipertahankan utuh, termasuk `#` atau `//` di dalamnya (`password = "abc #123"`).
+- Komentar inline (`# ...` atau `// ...` yang didahului spasi) dibuang untuk nilai tanpa kutip.
+- Direktif `include <path>` membaca file INI lain. Path relatif dicari relatif terhadap file yang meng-include (lalu working directory untuk kompatibilitas). File yang di-include **wajib berada di dalam direktori file INI utama** (setelah resolve symlink); traversal keluar direktori, siklus include, dan kedalaman lebih dari 10 level menghasilkan error.
 
 ### 🔧 JSON Format
 
@@ -448,6 +465,8 @@ cfg := config.Config{}
 err := cfg.Open("base.json", "env.json", "local.json")
 // Later files override earlier files
 ```
+
+Semantik override antar file JSON: object digabung (deep-merge), sedangkan array, nilai scalar, dan `null` **menggantikan** nilai lama secara utuh (array `["x"]` di `env.json` menggantikan `["a","b","c"]` di `base.json`; `null` menghapus key). Nilai `null` dalam satu file dianggap tidak di-set (getter mengembalikan default).
 
 ### 🎛️ **Environment-Specific Configs**
 
