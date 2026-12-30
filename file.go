@@ -60,16 +60,29 @@ func newFlatData() *flatData {
 // mergeInto menerapkan d ke dst dengan semantik deep-merge:
 // object digabung, sedangkan array/scalar/null menggantikan seluruh nilai lama.
 func (d *flatData) mergeInto(dst map[string]string) {
-	if len(dst) > 0 && (len(d.replace) > 0 || len(d.objects) > 0) {
+	if len(dst) > 0 {
 		for _, p := range d.objects {
 			delete(dst, p)
 		}
-		for _, p := range d.replace {
-			delete(dst, p)
-			prefix := p + "."
+		if len(d.replace) > 0 {
+			// Satu pass atas dst: O(N x kedalaman key), bukan O(P x N).
+			rs := make(map[string]struct{}, len(d.replace))
+			for _, p := range d.replace {
+				rs[p] = struct{}{}
+			}
 			for k := range dst {
-				if strings.HasPrefix(k, prefix) {
+				if _, ok := rs[k]; ok {
 					delete(dst, k)
+					continue
+				}
+				for i := 0; i < len(k); i++ {
+					if k[i] != '.' {
+						continue
+					}
+					if _, ok := rs[k[:i]]; ok {
+						delete(dst, k)
+						break
+					}
 				}
 			}
 		}
@@ -164,7 +177,7 @@ func canonicalPath(p string) (string, error) {
 
 // iniLoadCtx menyimpan state parsing satu file INI top-level beserta include-nya.
 type iniLoadCtx struct {
-	baseDir  string              // direktori kanonis file INI top-level; include tidak boleh keluar dari sini
+	roots    []string            // direktori yang diizinkan untuk include (kanonis): direktori file INI utama dan, bila file utama symlink, direktori targetnya
 	stack    []string            // path kanonis file yang sedang di-parse (deteksi siklus)
 	topLevel map[string]struct{} // path kanonis file top-level (include ke file ini di-skip)
 }
@@ -185,8 +198,15 @@ func readIniFile(path string, ctx *iniLoadCtx, out *flatData) error {
 	if err != nil {
 		return err
 	}
-	if ctx.baseDir == "" {
-		ctx.baseDir = filepath.Dir(canon)
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if ctx.roots == nil {
+		ctx.roots = []string{filepath.Dir(canon)}
+		if linkDir, err := filepath.EvalSymlinks(filepath.Dir(absPath)); err == nil && linkDir != ctx.roots[0] {
+			ctx.roots = append(ctx.roots, linkDir)
+		}
 	}
 	for _, s := range ctx.stack {
 		if s == canon {
@@ -199,11 +219,8 @@ func readIniFile(path string, ctx *iniLoadCtx, out *flatData) error {
 	ctx.stack = append(ctx.stack, canon)
 	defer func() { ctx.stack = ctx.stack[:len(ctx.stack)-1] }()
 
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
 	curDir := filepath.Dir(absPath)
+	canonDir := filepath.Dir(canon)
 
 	scanner := bufio.NewScanner(fi)
 	root := ``
@@ -221,7 +238,7 @@ func readIniFile(path string, ctx *iniLoadCtx, out *flatData) error {
 		} else if matches := regexRoot.FindStringSubmatch(line); matches != nil {
 			root = matches[1]
 		} else if matches := regexInclude.FindStringSubmatch(line); matches != nil {
-			target, err := resolveInclude(unquote(strings.TrimSpace(matches[1])), curDir, ctx)
+			target, err := resolveInclude(unquote(strings.TrimSpace(matches[1])), curDir, canonDir, ctx)
 			if err != nil {
 				return err
 			}
@@ -236,11 +253,12 @@ func readIniFile(path string, ctx *iniLoadCtx, out *flatData) error {
 	return scanner.Err()
 }
 
-// resolveInclude memvalidasi path include. Path relatif dicari relatif terhadap
-// direktori file yang meng-include, lalu (kompatibilitas) relatif terhadap working directory.
-// Path hasil resolve (setelah symlink) wajib berada di dalam direktori file INI top-level.
+// resolveInclude memvalidasi path include. Path relatif dicari berturut-turut relatif terhadap
+// direktori file yang meng-include, direktori target symlink-nya (bila file itu symlink), lalu
+// (kompatibilitas) working directory. Path hasil resolve (setelah symlink) wajib berada di dalam
+// salah satu direktori yang diizinkan (direktori file INI utama atau direktori target symlink-nya).
 // Mengembalikan "" jika target adalah file top-level yang sudah dibaca terpisah.
-func resolveInclude(p, curDir string, ctx *iniLoadCtx) (string, error) {
+func resolveInclude(p, curDir, canonDir string, ctx *iniLoadCtx) (string, error) {
 	if p == "" {
 		return "", errors.New("include directive without path")
 	}
@@ -248,7 +266,11 @@ func resolveInclude(p, curDir string, ctx *iniLoadCtx) (string, error) {
 	if filepath.IsAbs(p) {
 		candidates = []string{p}
 	} else {
-		candidates = []string{filepath.Join(curDir, p), p}
+		candidates = []string{filepath.Join(curDir, p)}
+		if canonDir != curDir {
+			candidates = append(candidates, filepath.Join(canonDir, p))
+		}
+		candidates = append(candidates, p)
 	}
 
 	var chosen string
@@ -266,14 +288,25 @@ func resolveInclude(p, curDir string, ctx *iniLoadCtx) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(ctx.baseDir, canon)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("include path %q escapes config directory %s", p, ctx.baseDir)
+	if !withinAny(canon, ctx.roots) {
+		return "", fmt.Errorf("include %q is not allowed: it resolves to %s, outside the allowed config directory (%s); "+
+			"since go-config v0.0.6 included files must live inside the directory of the main INI file "+
+			"(or of its symlink target): move the file there", p, canon, strings.Join(ctx.roots, ", "))
 	}
 	if _, ok := ctx.topLevel[canon]; ok {
 		return "", nil
 	}
 	return chosen, nil
+}
+
+func withinAny(path string, roots []string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, path)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
 }
 
 func unquote(s string) string {
@@ -336,7 +369,7 @@ func readJSONFile(path string, out *flatData) error {
 		return errors.New("invalid JSON: unexpected data after top-level value")
 	}
 	if m == nil {
-		return errors.New("invalid JSON: top-level value must be an object")
+		return nil // top-level null: config kosong (kompatibel dengan perilaku lama)
 	}
 
 	flattenJSONInto("", m, out)

@@ -29,6 +29,7 @@ type Config struct {
 	cbMu      sync.Mutex // State dispatcher callback onReload
 	cbRunning bool
 	cbPending bool
+	closed    bool // true setelah Close (sampai Open berikutnya): callback onReload tidak di-dispatch
 }
 
 // SetOnReload untuk mendaftarkan callback yang akan dipanggil setelah reload berhasil.
@@ -69,6 +70,10 @@ func (c *Config) Open(file ...string) error {
 	c.file = files
 	c.mu.Unlock()
 	c.loadMu.Unlock()
+
+	c.cbMu.Lock()
+	c.closed = false
+	c.cbMu.Unlock()
 
 	c.typeCacheMu.Lock()
 	if c.typeCache == nil {
@@ -355,8 +360,10 @@ func (c *Config) GetAllAsInterface() map[string]interface{} {
 			result[key] = ival
 		} else if fval, ok := parseFiniteFloat(value); ok {
 			result[key] = fval
-		} else if bval, err := strconv.ParseBool(value); err == nil {
-			result[key] = bval
+		} else if strings.EqualFold(value, "true") {
+			result[key] = true
+		} else if strings.EqualFold(value, "false") {
+			result[key] = false
 		} else {
 			result[key] = value
 		}
@@ -401,7 +408,24 @@ func (c *Config) GetAllKeys() []string {
 //	var config AppConfig
 //	err := cfg.MapToStruct(&config)
 func (c *Config) MapToStruct(out interface{}) error {
-	data := c.GetAllAsInterface()
+	// Konversi type-aware berdasarkan tipe field target (key flat = nama tag json),
+	// sehingga string berisi angka tetap string untuk field string.
+	node := c.typeNodeFor(out)
+	c.mu.RLock()
+	data := make(map[string]interface{}, len(c.storage))
+	for key, value := range c.storage {
+		var target *typeNode
+		if node != nil {
+			switch node.kind {
+			case reflect.Struct:
+				target = node.field(key)
+			case reflect.Map:
+				target = node.elem
+			}
+		}
+		data[key] = convertLeaf(value, target)
+	}
+	c.mu.RUnlock()
 
 	// Marshal ke JSON dulu
 	jsonBytes, err := json.Marshal(data)
@@ -638,11 +662,18 @@ func (c *Config) ClearCache() {
 }
 
 // Close menghentikan file watcher (menunggu goroutine-nya selesai) dan membersihkan
-// type cache. Aman dipanggil berkali-kali. Setelah Close, Open dapat dipanggil lagi.
+// type cache. Aman dipanggil berkali-kali, termasuk dari dalam callback OnReload/OnError.
+// Setelah Close mulai berjalan, tidak ada callback OnReload baru yang di-dispatch (callback
+// yang sudah berjalan sebelumnya dibiarkan selesai). Setelah Close, Open dapat dipanggil lagi.
 func (c *Config) Close() error {
+	c.cbMu.Lock()
+	c.closed = true
+	c.cbMu.Unlock()
+
 	c.watchMu.Lock()
-	err := c.stopWatcherLocked()
+	fw, err := c.detachWatcherLocked()
 	c.watchMu.Unlock()
+	waitWatcher(fw) // di luar lock: callback di goroutine watcher boleh memanggil method Config
 
 	c.typeCacheMu.Lock()
 	c.typeCache = nil

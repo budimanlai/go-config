@@ -46,7 +46,7 @@ func TestIncludePathTraversalRejected(t *testing.T) {
 			cfg := &config.Config{}
 			err := cfg.Open(p)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "escapes config directory")
+			assert.Contains(t, err.Error(), "outside the allowed config directory")
 			assert.Empty(t, cfg.GetString("api_key"))
 			_ = cfg.Close()
 		})
@@ -66,7 +66,7 @@ func TestIncludeSymlinkEscapeRejected(t *testing.T) {
 	cfg := &config.Config{}
 	err := cfg.Open(p)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "escapes config directory")
+	assert.Contains(t, err.Error(), "outside the allowed config directory")
 	_ = cfg.Close()
 }
 
@@ -565,6 +565,7 @@ func TestWatcherSurvivesAtomicRename(t *testing.T) {
 
 func TestWatcherSymlinkSwap(t *testing.T) {
 	defer config.SetWatchDebounceForTest(20 * time.Millisecond)()
+	defer config.SetSymlinkPollForTest(50 * time.Millisecond)()
 	dir := t.TempDir()
 	writeFile(t, dir, "v1/app.json", `{"v": 1}`)
 	writeFile(t, dir, "v2/app.json", `{"v": 2}`)

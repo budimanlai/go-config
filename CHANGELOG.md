@@ -10,8 +10,17 @@ dan proyek ini mengikuti [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 Rilis perbaikan keamanan & bug hasil audit (code review & security audit 2026-12-30).
 API publik tetap kompatibel; perubahan perilaku dicatat di bagian "Perubahan Perilaku".
 
+> ⚠️ **Perhatian rollout (include INI):** `include` yang menunjuk ke luar direktori file INI utama
+> kini membuat `Open()` mengembalikan error. Consumer yang menganggap error `Open()` fatal akan
+> **gagal start**. Contoh: go-cli memanggil `panic(e)` saat `Open()` gagal (`NewCliWithConfig`
+> dengan `AutoLoadConfig` dan `LoadConfig`), sehingga service berbasis go-cli/go-api-common akan
+> **panic saat boot**. Sebelum bump ke v0.0.6, cari direktif `include` di semua file `.ini`/`.conf`
+> yang dipakai (mis. `grep -rnE '^\s*include\s' <dir-config>`) dan pindahkan file yang di-include ke
+> direktori file utama (atau direktori target symlink-nya). Pesan error menyebut file utama,
+> direktif include, path hasil resolve, dan direktori yang diizinkan.
+
 ### 🔒 Keamanan
-- **Kritis**: Direktif `include` INI kini dibatasi ke direktori file INI utama (path dikanonisasi dengan `filepath.Abs` + `EvalSymlinks`); traversal (`include ../../.env`, path absolut di luar direktori, symlink keluar direktori) ditolak dengan error.
+- **Kritis**: Direktif `include` INI kini dibatasi ke direktori file INI utama (path dikanonisasi dengan `filepath.Abs` + `EvalSymlinks`); traversal (`include ../../.env`, path absolut di luar direktori, symlink keluar direktori) ditolak dengan error. Jika file INI utama adalah symlink, direktori symlink maupun direktori targetnya sama-sama diizinkan (pola symlink per file).
 - **Kritis**: Rekursi `include` tak berujung dicegah: deteksi siklus berbasis path kanonis dan batas kedalaman 10 level. Include ke file top-level yang sudah dibuka tetap di-skip seperti sebelumnya.
 - Regex `include` kini mewajibkan whitespace setelah `include` (`include_dir = x` tidak lagi dianggap include).
 - Pesan error `MapToStructFlat` tidak lagi menyertakan nilai mentah (mencegah kebocoran secret ke log).
@@ -25,7 +34,9 @@ API publik tetap kompatibel; perubahan perilaku dicatat di bagian "Perubahan Per
 - **Tinggi**: Kolisi cache reflection: `typeCache` kini di-key dengan `reflect.Type` (bukan `Type.String()`), sehingga dua tipe bernama sama dari paket/fungsi berbeda tidak saling menimpa.
 - **Tinggi**: Fallback auto-detect tipe memeriksa integer/float sebelum boolean dan hanya menerima literal `true`/`false`, sehingga `"0"`/`"1"` tetap angka dan `"t"`/`"f"` tetap string.
 - **Tinggi**: File watcher tidak lagi mati setelah atomic save/`rename`: watcher memantau direktori induk dan memfilter file target, serta mendeteksi swap symlink (Kubernetes ConfigMap). Event di-debounce, callback `onReload` diserialisasi, `IsWatching` di-reset saat watcher berhenti, dan panic saat reload tidak mematikan watcher.
-- **Sedang**: `Close()` kini selalu membersihkan type cache dan menunggu goroutine watcher selesai (sebelumnya return lebih awal).
+- Watcher juga memantau direktori target symlink, sehingga perubahan in-place pada file target symlink per file (config lokal UFC) tetap memicu reload, ditambah pemeriksaan ulang symlink berkala (1 detik) sebagai fallback untuk kqueue (macOS) yang kadang tidak mengirim event saat symlink ditimpa lewat rename.
+- **Sedang**: `Close()` kini selalu membersihkan type cache dan menunggu goroutine watcher selesai (sebelumnya return lebih awal). Penantian dilakukan tanpa memegang lock internal, sehingga callback `OnError`/`OnReload` yang memanggil `Open`/`WatchAndReload`/`Close` tidak deadlock dengan `Close()` paralel.
+- Setelah `Close()` mulai berjalan, tidak ada callback `onReload` baru yang di-dispatch (termasuk dari `Reload()` manual) sampai `Open()` dipanggil lagi; callback yang sudah berjalan dibiarkan selesai.
 - **Sedang**: `MapToStructAdvanced` mendeteksi field slice/array/map/pointer sebagai nested; struct campuran (nested + tag dot notation) diisi keduanya.
 - **Sedang**: `MapToStructFlat` mengembalikan error saat overflow (mis. `uint16` = 70000) alih-alih memotong nilai diam-diam.
 - **Sedang**: Parser INI menerima nama section/key dengan `_`, `-`, `.` (sebelumnya `[database_replica]` diabaikan dan menimpa `[database]`), dan nilai quoted berisi `#`/`//` tidak lagi terpotong.
@@ -34,6 +45,8 @@ API publik tetap kompatibel; perubahan perilaku dicatat di bagian "Perubahan Per
 - **Rendah**: Override multi-file kini deep-merge: array/scalar/null di file berikutnya menggantikan nilai lama secara utuh (tidak ada sisa elemen array lama), konflik scalar vs object deterministik.
 - **Rendah**: Deteksi ekstensi `.json` case-insensitive (`CONFIG.JSON`).
 - String `nan`/`inf` tidak lagi membuat `GetAllAsJSON`/`MapToStructNested` gagal.
+- `MapToStruct` kini type-aware berdasarkan tipe field target (string berisi angka seperti `"123456"` tetap string untuk field `string`; `"1"` diterima untuk field `bool`).
+- JSON top-level `null` diterima sebagai config kosong (seperti versi sebelumnya).
 
 ### ✨ Ditambahkan
 - `SetOnError(func(error))` untuk menerima error reload otomatis / watcher (default tetap ke `log`).
@@ -41,10 +54,11 @@ API publik tetap kompatibel; perubahan perilaku dicatat di bagian "Perubahan Per
 ### 🔧 Diubah
 - Regex INI dikompilasi sekali di level package; debug print `Skippp.. already read` dihapus.
 - `GetArrayObjectAuto` dan `GetArrayToStruct` kini satu pass atas storage (sebelumnya O(N×M)).
+- Merge multi-file satu pass atas storage (O(N × kedalaman key), bukan O(jumlah path × N)).
 - `Open()` boleh dipanggil ulang: daftar file yang di-watch ikut diperbarui. Setelah `Close()`, `Open()` dapat memulai watcher baru.
 
 ### ⚠️ Perubahan Perilaku
-- `include` ke file di luar direktori file INI utama, siklus include, atau kedalaman > 10 kini mengembalikan **error** (sebelumnya dibaca/rekursi tanpa batas). Path relatif dicari relatif terhadap file yang meng-include terlebih dahulu, lalu working directory.
+- `include` ke file di luar direktori file INI utama (atau direktori target symlink-nya), siklus include, atau kedalaman > 10 kini mengembalikan **error** (sebelumnya dibaca/rekursi tanpa batas). Dampaknya pada consumer: `Open()` gagal, dan consumer seperti go-cli akan **panic saat start** (lihat catatan rollout di atas). Path relatif dicari relatif terhadap file yang meng-include, lalu direktori target symlink-nya, lalu working directory.
 - Jika `Open()`/`Reload()` gagal, storage dan daftar file **tidak berubah** (sebelumnya storage terlanjur dikosongkan/terisi sebagian).
 - `null` JSON pada field object tidak membuat key (getter mengembalikan default, `GetAll` tidak memuat key tersebut); `null` di dalam array disimpan sebagai string kosong agar index tetap berurutan.
 - Pada `MapToStructNested`/`GetArrayToStruct`, nilai kosong (`""`) untuk field numerik/bool kini menghasilkan zero value (sebelumnya error unmarshal).
@@ -52,11 +66,15 @@ API publik tetap kompatibel; perubahan perilaku dicatat di bagian "Perubahan Per
 - Callback `onReload` tidak lagi dijalankan sebagai goroutine baru per reload: dijalankan serial dan reload beruntun dapat digabung (jumlah pemanggilan bisa lebih sedikit dari jumlah reload). Panic di callback di-recover dan dilaporkan via `SetOnError`/`log`.
 - Pesan error `MapToStructFlat` berubah format (`cannot convert value to int: value out of range`) tanpa menyertakan nilai.
 - Key/section INI yang mengandung `-` sekarang di-parse (sebelumnya diabaikan diam-diam).
-- Fallback auto-detect (`interface{}` / tipe tidak diketahui) tidak lagi mengubah `"t"`, `"f"`, `"T"`, `"F"` menjadi boolean.
+- Fallback auto-detect (`interface{}` / tipe tidak diketahui) tidak lagi mengubah `"t"`, `"f"`, `"T"`, `"F"` menjadi boolean, dan `"1"`/`"0"` kini menjadi angka (dulu `true`/`false`). Kode yang melakukan type assertion `.(bool)` pada nilai seperti itu di `map[string]interface{}` perlu disesuaikan.
+- `GetAllAsInterface` (dan `GetAllAsJSON`) tidak lagi mengubah `"t"`/`"f"`/`"T"`/`"F"` menjadi boolean; hanya `true`/`false` (case-insensitive). Angka tetap `int`/`float64` seperti sebelumnya.
+- `MapToStruct` tidak lagi gagal untuk field `string` berisi angka; field `bool` menerima nilai yang diterima `strconv.ParseBool` (`1`, `t`, dst).
+- Reload otomatis kini juga terpicu oleh perubahan in-place pada file target symlink (dulu tidak, karena watcher memantau direktori path symlink saja).
 
 ### 🧪 Testing
 - Test dummy/laporan tanpa assertion dihapus (`TestBenchmarkComparison`, `TestProductionReadinessChecklist`, `TestDebugArrayStructure`, `TestMemoryEfficiencyCheck`, `TestDetailedPerformanceReport`); `TestFlatToNested` kini benar-benar menguji `MapToStructNested` 3 level.
 - Regression test untuk setiap temuan audit, termasuk klaim v0.0.4: goroutine watcher berhenti setelah `Close()` (`runtime.NumGoroutine`), `IsWatching`/`CacheSize` pasca-`Close()`, dan concurrent `Open`/`Reload`/`ClearCache`/`SetOnReload` vs reader dengan start barrier di bawah `-race`.
+- Regression test hasil review lanjutan: `Close()` vs callback `OnError` yang memanggil `WatchAndReload` (deterministik lewat test hook), tidak ada `onReload` setelah `Close()`, include dengan file utama symlink, pesan error include, JSON top-level `null`, merge subtree dalam, `MapToStruct` type-aware, dan perubahan in-place pada target symlink.
 - Test memakai `t.TempDir()`, memeriksa error `Open()`, selalu `Close()`, dan tidak lagi memakai assertion wall-clock; folder `testdata/` hasil generate test dihapus.
 
 ## [0.0.5] - 2026-12-23
