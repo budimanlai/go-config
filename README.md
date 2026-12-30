@@ -37,7 +37,7 @@
 ## 📦 Instalasi
 
 ```sh
-go get github.com/Volta-Global/go-config
+go get github.com/budimanlai/go-config
 ```
 
 ---
@@ -51,7 +51,7 @@ package main
 
 import (
     "log"
-    "github.com/Volta-Global/go-config"
+    "github.com/budimanlai/go-config"
 )
 
 func main() {

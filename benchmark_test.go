@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/Volta-Global/go-config"
+	"github.com/budimanlai/go-config"
 )
 
 // BenchmarkMapToStructNested mengukur performance MapToStructNested

@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Volta-Global/go-config"
+	"github.com/budimanlai/go-config"
 	"github.com/stretchr/testify/require"
 )
 
