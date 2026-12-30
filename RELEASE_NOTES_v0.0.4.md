@@ -304,9 +304,9 @@ Terima kasih khusus kepada semua kontributor yang membuat release ini mungkin:
 
 ## 📞 Support & Feedback
 
-- **Issues**: [GitHub Issues](https://github.com/budimanlai/go-config/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/budimanlai/go-config/discussions)
-- **Dokumentasi**: [README.md](https://github.com/budimanlai/go-config/blob/main/README.md)
+- **Issues**: [GitHub Issues](https://github.com/Volta-Global/go-config/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/Volta-Global/go-config/discussions)
+- **Dokumentasi**: [README.md](https://github.com/Volta-Global/go-config/blob/main/README.md)
 
 ---
 

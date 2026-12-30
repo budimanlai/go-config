@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/Volta-Global/go-config"
 )
@@ -12,7 +11,7 @@ import (
 // BenchmarkMapToStructNested mengukur performance MapToStructNested
 func BenchmarkMapToStructNested(b *testing.B) {
 	// Setup test data
-	writeFile("testdata/benchmark.json", `{
+	p := writeFile(b, b.TempDir(), "benchmark.json", `{
 		"app": {"name": "benchmark-app", "version": "2.0", "debug": true},
 		"database": {"host": "localhost", "port": 5432, "ssl": true},
 		"cache": {"ttl": 3600, "size": 1000},
@@ -24,7 +23,7 @@ func BenchmarkMapToStructNested(b *testing.B) {
 	}`)
 
 	cfg := config.Config{}
-	err := cfg.Open("testdata/benchmark.json")
+	err := cfg.Open(p)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -68,12 +67,12 @@ func BenchmarkMapToStructNested(b *testing.B) {
 
 // BenchmarkMapToStructNestedCached mengukur performance dengan caching
 func BenchmarkMapToStructNestedCached(b *testing.B) {
-	writeFile("testdata/benchmark_cached.json", `{
+	p := writeFile(b, b.TempDir(), "benchmark_cached.json", `{
 		"data": {"value": 42, "name": "cached-test"}
 	}`)
 
 	cfg := config.Config{}
-	err := cfg.Open("testdata/benchmark_cached.json")
+	err := cfg.Open(p)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -104,7 +103,7 @@ func BenchmarkMapToStructNestedCached(b *testing.B) {
 
 // BenchmarkGetAllAsInterface mengukur performance konversi data
 func BenchmarkGetAllAsInterface(b *testing.B) {
-	writeFile("testdata/benchmark_interface.json", `{
+	p := writeFile(b, b.TempDir(), "benchmark_interface.json", `{
 		"string_field": "test",
 		"int_field": 123,
 		"float_field": 45.67,
@@ -113,7 +112,7 @@ func BenchmarkGetAllAsInterface(b *testing.B) {
 	}`)
 
 	cfg := config.Config{}
-	err := cfg.Open("testdata/benchmark_interface.json")
+	err := cfg.Open(p)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -129,12 +128,12 @@ func BenchmarkGetAllAsInterface(b *testing.B) {
 
 // BenchmarkConcurrentAccess mengukur performance concurrent access
 func BenchmarkConcurrentAccess(b *testing.B) {
-	writeFile("testdata/benchmark_concurrent.json", `{
+	p := writeFile(b, b.TempDir(), "benchmark_concurrent.json", `{
 		"shared": {"counter": 100, "active": true}
 	}`)
 
 	cfg := config.Config{}
-	err := cfg.Open("testdata/benchmark_concurrent.json")
+	err := cfg.Open(p)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -177,10 +176,10 @@ func BenchmarkLargeDataset(b *testing.B) {
 	}
 	largeData += `]}`
 
-	writeFile("testdata/benchmark_large.json", largeData)
+	p := writeFile(b, b.TempDir(), "benchmark_large.json", largeData)
 
 	cfg := config.Config{}
-	err := cfg.Open("testdata/benchmark_large.json")
+	err := cfg.Open(p)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -215,12 +214,12 @@ func BenchmarkLargeDataset(b *testing.B) {
 
 // BenchmarkMemoryUsage mengukur memory usage
 func BenchmarkMemoryUsage(b *testing.B) {
-	writeFile("testdata/benchmark_memory.json", `{
+	p := writeFile(b, b.TempDir(), "benchmark_memory.json", `{
 		"config": {"key1": "value1", "key2": 42, "key3": true}
 	}`)
 
 	cfg := config.Config{}
-	err := cfg.Open("testdata/benchmark_memory.json")
+	err := cfg.Open(p)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -256,9 +255,10 @@ func BenchmarkMemoryUsage(b *testing.B) {
 	b.Logf("Memory allocated per operation: %d bytes", (m2.TotalAlloc-m1.TotalAlloc)/uint64(b.N))
 }
 
-// TestPerformanceComparison membandingkan performance sebelum dan sesudah optimasi
-func TestPerformanceComparison(t *testing.T) {
-	writeFile("testdata/perf_test.json", `{
+// TestTypeCacheReuse memastikan hasil reflection di-cache per tipe dan dipakai ulang
+// (tanpa assertion berbasis wall-clock yang flaky).
+func TestTypeCacheReuse(t *testing.T) {
+	p := writeFile(t, t.TempDir(), "perf_test.json", `{
 		"app": {"name": "perf-test", "version": "1.0"},
 		"items": [
 			{"id": "1", "value": 100},
@@ -266,19 +266,12 @@ func TestPerformanceComparison(t *testing.T) {
 			{"id": "3", "value": 300}
 		]
 	}`)
-
-	cfg := config.Config{}
-	err := cfg.Open("testdata/perf_test.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cfg.Close()
+	cfg := openConfig(t, p)
 
 	type Item struct {
 		ID    string `json:"id"`
 		Value int    `json:"value"`
 	}
-
 	type PerfConfig struct {
 		App struct {
 			Name    string `json:"name"`
@@ -287,97 +280,23 @@ func TestPerformanceComparison(t *testing.T) {
 		Items []Item `json:"items"`
 	}
 
-	// Test first call (cache miss)
-	start := time.Now()
-	var config1 PerfConfig
-	err = cfg.MapToStructNested(&config1)
-	firstCallDuration := time.Since(start)
-	if err != nil {
+	var first, second PerfConfig
+	if err := cfg.MapToStructNested(&first); err != nil {
 		t.Fatal(err)
 	}
-
-	// Test second call (cache hit)
-	start = time.Now()
-	var config2 PerfConfig
-	err = cfg.MapToStructNested(&config2)
-	secondCallDuration := time.Since(start)
-	if err != nil {
+	if got := cfg.GetStats().CacheSize; got != 1 {
+		t.Fatalf("cache size after first call = %d, want 1", got)
+	}
+	if err := cfg.MapToStructNested(&second); err != nil {
 		t.Fatal(err)
 	}
-
-	// Performance metrics
-	stats := cfg.GetStats()
-
-	t.Logf("Performance Metrics:")
-	t.Logf("  First call (cache miss): %v", firstCallDuration)
-	t.Logf("  Second call (cache hit): %v", secondCallDuration)
-	t.Logf("  Cache hit speedup: %.2fx", float64(firstCallDuration)/float64(secondCallDuration))
-	t.Logf("  Storage size: %d entries", stats.StorageSize)
-	t.Logf("  Cache size: %d entries", stats.CacheSize)
-	t.Logf("  Files watched: %d", stats.FilesWatched)
-	t.Logf("  Watching active: %v", stats.IsWatching)
-
-	// Assertions
-	if secondCallDuration >= firstCallDuration {
-		t.Logf("Warning: Second call not faster than first (caching may not be effective)")
+	if got := cfg.GetStats().CacheSize; got != 1 {
+		t.Fatalf("cache size after second call = %d, want 1", got)
 	}
-
-	if stats.CacheSize == 0 {
-		t.Error("Cache should contain entries after struct mapping")
+	if first.App.Name != "perf-test" || len(first.Items) != 3 || first.Items[2].ID != "3" || first.Items[2].Value != 300 {
+		t.Fatalf("unexpected mapping result: %+v", first)
 	}
-}
-
-// TestMemoryEfficiencyCheck mengukur memory efficiency
-func TestMemoryEfficiencyCheck(t *testing.T) {
-	writeFile("testdata/memory_test.json", `{
-		"data": {"items": [{"id": "1"}, {"id": "2"}, {"id": "3"}]}
-	}`)
-
-	cfg := config.Config{}
-	err := cfg.Open("testdata/memory_test.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cfg.Close()
-
-	type Item struct {
-		ID string `json:"id"`
-	}
-	type MemTestConfig struct {
-		Data struct {
-			Items []Item `json:"items"`
-		} `json:"data"`
-	}
-
-	var m1, m2 runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&m1)
-
-	// Perform multiple operations
-	for i := 0; i < 100; i++ {
-		var config MemTestConfig
-		err := cfg.MapToStructNested(&config)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	runtime.GC()
-	runtime.ReadMemStats(&m2)
-
-	allocatedBytes := m2.TotalAlloc - m1.TotalAlloc
-	t.Logf("Memory efficiency metrics:")
-	t.Logf("  Total allocated: %d bytes", allocatedBytes)
-	t.Logf("  Per operation: %d bytes", allocatedBytes/100)
-	t.Logf("  Current heap: %d bytes", m2.HeapAlloc)
-
-	// Test cache effectiveness
-	stats := cfg.GetStats()
-	t.Logf("  Cache entries: %d", stats.CacheSize)
-
-	// Memory should be reasonable (less than 1KB per operation for this simple case)
-	bytesPerOp := allocatedBytes / 100
-	if bytesPerOp > 1024 {
-		t.Logf("Warning: High memory usage per operation: %d bytes", bytesPerOp)
+	if len(second.Items) != len(first.Items) || second.App != first.App {
+		t.Fatalf("cached mapping differs: %+v vs %+v", second, first)
 	}
 }

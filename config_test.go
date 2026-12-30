@@ -2,32 +2,24 @@ package config_test
 
 import (
 	"encoding/json"
-	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Volta-Global/go-config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func writeFile(path, content string) {
-	_ = os.MkdirAll("testdata", 0755)
-	f, _ := os.Create(path)
-	defer f.Close()
-	f.WriteString(content)
-}
-
 func TestINIConfig(t *testing.T) {
-	writeFile("testdata/test.conf", `
+	p := writeFile(t, t.TempDir(), "test.conf", `
 [database]
 hostname = localhost
 port = 3306
 enabled = true
 `)
 
-	cfg := config.Config{}
-	err := cfg.Open("testdata/test.conf")
-	assert.NoError(t, err)
+	cfg := openConfig(t, p)
 	assert.Equal(t, "localhost", cfg.GetString("database.hostname"))
 	assert.Equal(t, 3306, cfg.GetInt("database.port"))
 	assert.Equal(t, true, cfg.GetBool("database.enabled"))
@@ -35,7 +27,7 @@ enabled = true
 }
 
 func TestJSONConfig(t *testing.T) {
-	writeFile("testdata/test.json", `
+	p := writeFile(t, t.TempDir(), "test.json", `
 {
   "app": {
     "name": "myapp",
@@ -48,9 +40,7 @@ func TestJSONConfig(t *testing.T) {
   ]
 }
 `)
-	cfg := config.Config{}
-	err := cfg.Open("testdata/test.json")
-	assert.NoError(t, err)
+	cfg := openConfig(t, p)
 	assert.Equal(t, "myapp", cfg.GetString("app.name"))
 	assert.Equal(t, true, cfg.GetBool("app.debug"))
 	assert.Equal(t, 1, cfg.GetInt("numbers.0"))
@@ -60,15 +50,14 @@ func TestJSONConfig(t *testing.T) {
 }
 
 func TestGetArrayString(t *testing.T) {
-	writeFile("testdata/arr.json", `{"arr":["x","y","z"]}`)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/arr.json")
+	p := writeFile(t, t.TempDir(), "arr.json", `{"arr":["x","y","z"]}`)
+	cfg := openConfig(t, p)
 	arr := cfg.GetArrayString("arr")
 	assert.Equal(t, []string{"x", "y", "z"}, arr)
 }
 
 func TestGetArrayObjectAuto(t *testing.T) {
-	writeFile("testdata/obj.json", `
+	p := writeFile(t, t.TempDir(), "obj.json", `
 {
   "servers": [
     {"host": "a", "port": 1},
@@ -76,8 +65,7 @@ func TestGetArrayObjectAuto(t *testing.T) {
   ]
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/obj.json")
+	cfg := openConfig(t, p)
 	arr := cfg.GetArrayObjectAuto("servers")
 	assert.Len(t, arr, 2)
 	assert.Equal(t, "a", arr[0]["host"])
@@ -89,7 +77,7 @@ func TestGetArrayToStruct(t *testing.T) {
 		Host string `json:"host"`
 		Port int    `json:"port"`
 	}
-	writeFile("testdata/obj2.json", `
+	p := writeFile(t, t.TempDir(), "obj2.json", `
 {
   "servers": [
     {"host": "a", "port": 1},
@@ -97,8 +85,7 @@ func TestGetArrayToStruct(t *testing.T) {
   ]
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/obj2.json")
+	cfg := openConfig(t, p)
 	var servers []Server
 	err := cfg.GetArrayToStruct("servers", &servers)
 	assert.NoError(t, err)
@@ -107,63 +94,62 @@ func TestGetArrayToStruct(t *testing.T) {
 }
 
 func TestReloadAndCallback(t *testing.T) {
-	writeFile("testdata/reload2.conf", `
+	dir := t.TempDir()
+	p := writeFile(t, dir, "reload2.conf", `
 [main]
 val = 1
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/reload2.conf")
+	cfg := openConfig(t, p)
 
-	called := make(chan bool, 1)
-	cfg.SetOnReload(func() { called <- true })
+	var calls int32
+	called := make(chan struct{}, 16)
+	cfg.SetOnReload(func() {
+		atomic.AddInt32(&calls, 1)
+		called <- struct{}{}
+	})
 
-	// Ubah file, lalu reload
-	writeFile("testdata/reload2.conf", `
+	// Ubah file, lalu reload manual
+	writeFile(t, dir, "reload2.conf", `
 [main]
 val = 2
 `)
-	_ = cfg.Reload()
+	require.NoError(t, cfg.Reload())
+	assert.Equal(t, 2, cfg.GetInt("main.val"))
 
-	// Tunggu callback dipanggil (dengan timeout)
 	select {
 	case <-called:
-		// OK, callback dipanggil
-	case <-time.After(1 * time.Second):
-		t.Error("reload callback not called")
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload callback not called")
 	}
-	assert.Equal(t, 2, cfg.GetInt("main.val"))
 }
 
 func TestWatchAndReload(t *testing.T) {
-	writeFile("testdata/watch.conf", `
+	defer config.SetWatchDebounceForTest(20 * time.Millisecond)()
+	dir := t.TempDir()
+	p := writeFile(t, dir, "watch.conf", `
 [main]
 val = 1
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/watch.conf")
+	cfg := openConfig(t, p)
 
-	called := make(chan bool, 1)
-	cfg.SetOnReload(func() { called <- true })
+	called := make(chan struct{}, 16)
+	cfg.SetOnReload(func() { called <- struct{}{} })
 
-	// Ubah file setelah delay
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		writeFile("testdata/watch.conf", `
+	writeFile(t, dir, "watch.conf", `
 [main]
 val = 99
 `)
-	}()
 
+	require.Eventually(t, func() bool { return cfg.GetInt("main.val") == 99 }, 5*time.Second, 10*time.Millisecond)
 	select {
 	case <-called:
-		assert.Equal(t, 99, cfg.GetInt("main.val"))
-	case <-time.After(2 * time.Second):
-		t.Error("reload callback not called")
+	case <-time.After(5 * time.Second):
+		t.Fatal("reload callback not called")
 	}
 }
 
 func TestGetAll(t *testing.T) {
-	writeFile("testdata/getall.json", `
+	p := writeFile(t, t.TempDir(), "getall.json", `
 {
   "app": {
     "name": "testapp",
@@ -176,8 +162,7 @@ func TestGetAll(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/getall.json")
+	cfg := openConfig(t, p)
 
 	// Test GetAll() - returns map[string]string
 	allSettings := cfg.GetAll()
@@ -193,7 +178,7 @@ func TestGetAll(t *testing.T) {
 }
 
 func TestGetAllKeys(t *testing.T) {
-	writeFile("testdata/getkeys.json", `
+	p := writeFile(t, t.TempDir(), "getkeys.json", `
 {
   "app": {
     "name": "testapp",
@@ -204,8 +189,7 @@ func TestGetAllKeys(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/getkeys.json")
+	cfg := openConfig(t, p)
 
 	keys := cfg.GetAllKeys()
 	assert.Contains(t, keys, "app.name")
@@ -215,7 +199,7 @@ func TestGetAllKeys(t *testing.T) {
 }
 
 func TestGetAllAsInterface(t *testing.T) {
-	writeFile("testdata/getinterface.json", `
+	p := writeFile(t, t.TempDir(), "getinterface.json", `
 {
   "app": {
     "name": "testapp",
@@ -226,8 +210,7 @@ func TestGetAllAsInterface(t *testing.T) {
   "numbers": [1, 2, 3]
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/getinterface.json")
+	cfg := openConfig(t, p)
 
 	// Test GetAllAsInterface() - returns map[string]interface{} with proper types
 	allSettings := cfg.GetAllAsInterface()
@@ -255,7 +238,7 @@ func TestGetAllAsInterface(t *testing.T) {
 }
 
 func TestGetAllAsJSON(t *testing.T) {
-	writeFile("testdata/getjson.json", `
+	p := writeFile(t, t.TempDir(), "getjson.json", `
 {
   "app": {
     "name": "testapp",
@@ -264,8 +247,7 @@ func TestGetAllAsJSON(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/getjson.json")
+	cfg := openConfig(t, p)
 
 	// Test GetAllAsJSON()
 	jsonStr, err := cfg.GetAllAsJSON()
@@ -287,7 +269,7 @@ func TestGetAllAsJSON(t *testing.T) {
 }
 
 func TestMapToStruct(t *testing.T) {
-	writeFile("testdata/mapstruct.json", `
+	p := writeFile(t, t.TempDir(), "mapstruct.json", `
 {
   "database": {
     "host": "localhost",
@@ -301,8 +283,7 @@ func TestMapToStruct(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/mapstruct.json")
+	cfg := openConfig(t, p)
 
 	// Test MapToStruct with nested structure
 	type AppConfig struct {
@@ -326,7 +307,7 @@ func TestMapToStruct(t *testing.T) {
 }
 
 func TestMapToStructFlat(t *testing.T) {
-	writeFile("testdata/mapflat.json", `
+	p := writeFile(t, t.TempDir(), "mapflat.json", `
 {
   "server": {
     "host": "127.0.0.1",
@@ -340,8 +321,7 @@ func TestMapToStructFlat(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/mapflat.json")
+	cfg := openConfig(t, p)
 
 	// Test MapToStructFlat with flat structure
 	type FlatConfig struct {
@@ -367,8 +347,8 @@ func TestMapToStructFlat(t *testing.T) {
 }
 
 func TestMapToStructError(t *testing.T) {
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/test.conf")
+	p := writeFile(t, t.TempDir(), "test.conf", "[a]\nb = 1\n")
+	cfg := openConfig(t, p)
 
 	// Test error cases
 	var notAPointer string
@@ -383,7 +363,7 @@ func TestMapToStructError(t *testing.T) {
 }
 
 func TestMapToStructNested(t *testing.T) {
-	writeFile("testdata/nested.json", `
+	p := writeFile(t, t.TempDir(), "nested.json", `
 {
   "database": {
     "host": "localhost",
@@ -405,8 +385,7 @@ func TestMapToStructNested(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/nested.json")
+	cfg := openConfig(t, p)
 
 	// Test nested structure mapping
 	type DatabaseConfig struct {
@@ -460,7 +439,7 @@ func TestMapToStructNested(t *testing.T) {
 }
 
 func TestMapToStructAdvanced(t *testing.T) {
-	writeFile("testdata/advanced.json", `
+	p := writeFile(t, t.TempDir(), "advanced.json", `
 {
   "server": {
     "host": "0.0.0.0",
@@ -473,8 +452,7 @@ func TestMapToStructAdvanced(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/advanced.json")
+	cfg := openConfig(t, p)
 
 	// Test 1: Nested structure (should use nested mapping)
 	type ServerConfig struct {
@@ -522,7 +500,7 @@ func TestMapToStructAdvanced(t *testing.T) {
 }
 
 func TestFlatToNested(t *testing.T) {
-	writeFile("testdata/flatnested.json", `
+	p := writeFile(t, t.TempDir(), "flatnested.json", `
 {
   "level1": {
     "level2": {
@@ -534,21 +512,35 @@ func TestFlatToNested(t *testing.T) {
   "simple": "value"
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/flatnested.json")
+	cfg := openConfig(t, p)
 
-	// Test konversi flat ke nested secara internal
-	nestedData := cfg.GetAllAsInterface()
+	// Storage tetap flat (dot notation)...
+	flat := cfg.GetAllAsInterface()
+	assert.Equal(t, "deep", flat["level1.level2.level3.value"])
+	assert.Equal(t, "value", flat["simple"])
 
-	// Verify struktur nested terbentuk dengan benar
-	assert.Contains(t, nestedData, "level1.level2.level3.value")
-	assert.Contains(t, nestedData, "simple")
-	assert.Equal(t, "deep", nestedData["level1.level2.level3.value"])
-	assert.Equal(t, "value", nestedData["simple"])
+	// ...dan MapToStructNested benar-benar membangun struktur 3 level.
+	type Level3 struct {
+		Value string `json:"value"`
+	}
+	type Level2 struct {
+		Level3 Level3 `json:"level3"`
+	}
+	type Level1 struct {
+		Level2 Level2 `json:"level2"`
+	}
+	type Root struct {
+		Level1 Level1 `json:"level1"`
+		Simple string `json:"simple"`
+	}
+	var out Root
+	require.NoError(t, cfg.MapToStructNested(&out))
+	assert.Equal(t, "deep", out.Level1.Level2.Level3.Value)
+	assert.Equal(t, "value", out.Simple)
 }
 
 func TestMapToStructWithArrays(t *testing.T) {
-	writeFile("testdata/arrays.json", `
+	p := writeFile(t, t.TempDir(), "arrays.json", `
 {
   "app": {
     "name": "testapp",
@@ -561,8 +553,7 @@ func TestMapToStructWithArrays(t *testing.T) {
   "numbers": [1, 2, 3, 4, 5]
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/arrays.json")
+	cfg := openConfig(t, p)
 
 	// Test 1: Nested structure dengan array
 	type Server struct {
@@ -599,7 +590,7 @@ func TestMapToStructWithArrays(t *testing.T) {
 }
 
 func TestMapToStructWithFlatArrays(t *testing.T) {
-	writeFile("testdata/flatarray.json", `
+	p := writeFile(t, t.TempDir(), "flatarray.json", `
 {
   "app": {
     "name": "testapp"
@@ -610,8 +601,7 @@ func TestMapToStructWithFlatArrays(t *testing.T) {
   ]
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/flatarray.json")
+	cfg := openConfig(t, p)
 
 	// Test flat mapping dengan array elements
 	type FlatArrayConfig struct {
@@ -633,7 +623,7 @@ func TestMapToStructWithFlatArrays(t *testing.T) {
 }
 
 func TestMapToStructWithComplexObjects(t *testing.T) {
-	writeFile("testdata/complex.json", `
+	p := writeFile(t, t.TempDir(), "complex.json", `
 {
   "database": {
     "primary": {
@@ -668,8 +658,7 @@ func TestMapToStructWithComplexObjects(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/complex.json")
+	cfg := openConfig(t, p)
 
 	// Test complex nested structure
 	type DBConfig struct {
@@ -728,38 +717,32 @@ func TestMapToStructWithComplexObjects(t *testing.T) {
 	assert.Equal(t, 6379, config.Cache.Redis.Clusters[1].Port)
 }
 
-func TestDebugArrayStructure(t *testing.T) {
-	writeFile("testdata/debug.json", `
+func TestArrayOfPrimitivesNested(t *testing.T) {
+	p := writeFile(t, t.TempDir(), "debug.json", `
 {
   "simple": ["a", "b", "c"],
   "numbers": [1, 2, 3]
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/debug.json")
+	cfg := openConfig(t, p)
 
-	// Debug: lihat struktur flat storage
-	allData := cfg.GetAll()
-	t.Logf("Flat storage: %+v", allData)
+	assert.Equal(t, map[string]string{
+		"simple.0": "a", "simple.1": "b", "simple.2": "c",
+		"numbers.0": "1", "numbers.1": "2", "numbers.2": "3",
+	}, cfg.GetAll())
 
-	// Debug: lihat hasil nested conversion
-	nestedData := cfg.GetAllAsInterface() // Ini masih flat
-	t.Logf("GetAllAsInterface: %+v", nestedData)
-
-	// Test simple nested structure
 	type SimpleConfig struct {
 		Simple  []string `json:"simple"`
 		Numbers []int    `json:"numbers"`
 	}
-
-	var config SimpleConfig
-	err := cfg.MapToStructNested(&config)
-	t.Logf("MapToStructNested error: %v", err)
-	t.Logf("Result: %+v", config)
+	var out SimpleConfig
+	require.NoError(t, cfg.MapToStructNested(&out))
+	assert.Equal(t, []string{"a", "b", "c"}, out.Simple)
+	assert.Equal(t, []int{1, 2, 3}, out.Numbers)
 }
 
 func TestMapToStructNestedStringNumbers(t *testing.T) {
-	writeFile("testdata/stringnumbers.json", `
+	p := writeFile(t, t.TempDir(), "stringnumbers.json", `
 {
   "user": {
     "id": "1234567",
@@ -775,8 +758,7 @@ func TestMapToStructNestedStringNumbers(t *testing.T) {
   }
 }
 `)
-	cfg := config.Config{}
-	_ = cfg.Open("testdata/stringnumbers.json")
+	cfg := openConfig(t, p)
 
 	// Test struct dengan string field yang berisi angka
 	type UserConfig struct {

@@ -2,129 +2,400 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
+// File merepresentasikan satu file konfigurasi (.ini atau .json).
 type File struct {
 	filename string
 }
 
 const (
-	strRootLine = `^(?Ui)\s*([-]|)\[([a-z0-9]+)\].*$`
-	strLine     = `^(?Ui)\s*([a-z0-9_.]+)\s*=\s*(.*)(\s+(?:#|/{2,}).*|)\s*$`
-	strInclude  = `^include\s*(.*)\s*`
+	strRootLine = `^(?i)\s*-?\[([a-z0-9_.-]+)\].*$`
+	strLine     = `^(?i)\s*([a-z0-9_.-]+)\s*=\s*(.*)$`
+	strInclude  = `^\s*include\s+(.+)$`
+
+	// maxIncludeDepth membatasi kedalaman direktif `include` INI bersarang.
+	maxIncludeDepth = 10
 )
 
+// Regex dikompilasi sekali di level package (bukan setiap pemanggilan ReadIni).
+var (
+	regexLine    = regexp.MustCompile(strLine)
+	regexRoot    = regexp.MustCompile(strRootLine)
+	regexInclude = regexp.MustCompile(strInclude)
+)
+
+// NewFile membuat File untuk path yang diberikan.
 func NewFile(name string) File {
 	return File{
 		filename: name,
 	}
 }
 
+// flatData menampung hasil parsing satu file konfigurasi sebelum di-merge ke storage.
+//
+// replace berisi path yang subtree lamanya (key itu sendiri dan semua key "path.*")
+// harus dihapus dari hasil file sebelumnya saat merge (array, scalar, dan null JSON).
+// objects berisi path object JSON; hanya key scalar lama dengan nama persis sama yang dihapus.
+type flatData struct {
+	values  map[string]string
+	replace []string
+	objects []string
+}
+
+func newFlatData() *flatData {
+	return &flatData{values: make(map[string]string)}
+}
+
+// mergeInto menerapkan d ke dst dengan semantik deep-merge:
+// object digabung, sedangkan array/scalar/null menggantikan seluruh nilai lama.
+func (d *flatData) mergeInto(dst map[string]string) {
+	if len(dst) > 0 && (len(d.replace) > 0 || len(d.objects) > 0) {
+		for _, p := range d.objects {
+			delete(dst, p)
+		}
+		for _, p := range d.replace {
+			delete(dst, p)
+			prefix := p + "."
+			for k := range dst {
+				if strings.HasPrefix(k, prefix) {
+					delete(dst, k)
+				}
+			}
+		}
+	}
+	for k, v := range d.values {
+		dst[k] = v
+	}
+}
+
+// isJSONFile mengecek ekstensi .json secara case-insensitive.
+func isJSONFile(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".json")
+}
+
+// loadFiles mem-parse seluruh file ke map baru. Storage aktif tidak disentuh,
+// sehingga caller dapat melakukan swap atomik hanya jika semua file berhasil.
+func loadFiles(files []string) (map[string]string, error) {
+	topLevel := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if canon, err := canonicalPath(f); err == nil {
+			topLevel[canon] = struct{}{}
+		}
+	}
+
+	storage := make(map[string]string)
+	for _, f := range files {
+		d := newFlatData()
+		var err error
+		if isJSONFile(f) {
+			err = readJSONFile(f, d)
+		} else {
+			err = readIniTop(f, topLevel, d)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read config file %s: %w", f, err)
+		}
+		d.mergeInto(storage)
+	}
+	return storage, nil
+}
+
+// ReadIni membaca file INI dan menggabungkan hasilnya ke storage Config.
+// Storage hanya diubah jika seluruh file (termasuk include) berhasil di-parse.
 func (f *File) ReadIni(c *Config) error {
-	fi, e := os.Open(f.filename)
-	if e != nil {
-		return e
+	c.mu.RLock()
+	files := append([]string(nil), c.file...)
+	c.mu.RUnlock()
+
+	topLevel := make(map[string]struct{}, len(files))
+	for _, p := range files {
+		if canon, err := canonicalPath(p); err == nil {
+			topLevel[canon] = struct{}{}
+		}
+	}
+
+	d := newFlatData()
+	if err := readIniTop(f.filename, topLevel, d); err != nil {
+		return err
+	}
+	c.mergeStorage(d)
+	return nil
+}
+
+// ReadJSON membaca file JSON dan menggabungkan hasil flatten ke storage Config.
+// Storage hanya diubah jika file berhasil di-parse.
+func (f *File) ReadJSON(c *Config) error {
+	d := newFlatData()
+	if err := readJSONFile(f.filename, d); err != nil {
+		return err
+	}
+	c.mergeStorage(d)
+	return nil
+}
+
+func (c *Config) mergeStorage(d *flatData) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.storage == nil {
+		c.storage = make(map[string]string)
+	}
+	d.mergeInto(c.storage)
+}
+
+// canonicalPath mengembalikan path absolut dengan symlink sudah di-resolve.
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
+}
+
+// iniLoadCtx menyimpan state parsing satu file INI top-level beserta include-nya.
+type iniLoadCtx struct {
+	baseDir  string              // direktori kanonis file INI top-level; include tidak boleh keluar dari sini
+	stack    []string            // path kanonis file yang sedang di-parse (deteksi siklus)
+	topLevel map[string]struct{} // path kanonis file top-level (include ke file ini di-skip)
+}
+
+func readIniTop(path string, topLevel map[string]struct{}, out *flatData) error {
+	ctx := &iniLoadCtx{topLevel: topLevel}
+	return readIniFile(path, ctx, out)
+}
+
+func readIniFile(path string, ctx *iniLoadCtx, out *flatData) error {
+	fi, err := os.Open(path)
+	if err != nil {
+		return err
 	}
 	defer fi.Close()
 
+	canon, err := canonicalPath(path)
+	if err != nil {
+		return err
+	}
+	if ctx.baseDir == "" {
+		ctx.baseDir = filepath.Dir(canon)
+	}
+	for _, s := range ctx.stack {
+		if s == canon {
+			return fmt.Errorf("include cycle detected at %s", path)
+		}
+	}
+	if len(ctx.stack) > maxIncludeDepth {
+		return fmt.Errorf("include depth exceeds limit of %d at %s", maxIncludeDepth, path)
+	}
+	ctx.stack = append(ctx.stack, canon)
+	defer func() { ctx.stack = ctx.stack[:len(ctx.stack)-1] }()
+
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	curDir := filepath.Dir(absPath)
+
 	scanner := bufio.NewScanner(fi)
-	regexLine := regexp.MustCompile(strLine)
-	regexRoot := regexp.MustCompile(strRootLine)
-	regexInclude := regexp.MustCompile(strInclude)
-
 	root := ``
-
 	for scanner.Scan() {
-		strLine := scanner.Text()
+		line := scanner.Text()
 
-		if matches := regexLine.FindStringSubmatch(strLine); len(matches) > 0 {
+		if matches := regexLine.FindStringSubmatch(line); matches != nil {
 			key := strings.TrimSpace(matches[1])
-			val := strings.TrimSpace(matches[2])
-			if strings.HasPrefix(val, `"`) && strings.HasSuffix(val, `"`) {
-				val = val[1 : len(val)-1]
-			}
+			val := parseIniValue(matches[2])
 			keyPath := key
 			if root != "" {
 				keyPath = root + "." + key
 			}
-			c.storage[keyPath] = val
-		} else if matches := regexRoot.FindStringSubmatch(strLine); len(matches) > 0 {
-			root = matches[2]
-		} else if matches := regexInclude.FindStringSubmatch(strLine); len(matches) >= 2 {
-			path := matches[1]
-			if !contains(c.file, path) {
-				f2 := NewFile(path)
-				e := f2.ReadIni(c)
-				if e != nil {
-					return e
-				}
-				// Hindari append ke c.file di sini
-			} else {
-				fmt.Println(`Skippp.. already read`, path)
+			out.values[keyPath] = val
+		} else if matches := regexRoot.FindStringSubmatch(line); matches != nil {
+			root = matches[1]
+		} else if matches := regexInclude.FindStringSubmatch(line); matches != nil {
+			target, err := resolveInclude(unquote(strings.TrimSpace(matches[1])), curDir, ctx)
+			if err != nil {
+				return err
+			}
+			if target == "" {
+				continue // file top-level, sudah dibaca terpisah
+			}
+			if err := readIniFile(target, ctx, out); err != nil {
+				return err
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	return nil
+	return scanner.Err()
 }
 
-func contains(s []string, str string) bool {
-	for _, v := range s {
-		if v == str {
-			return true
+// resolveInclude memvalidasi path include. Path relatif dicari relatif terhadap
+// direktori file yang meng-include, lalu (kompatibilitas) relatif terhadap working directory.
+// Path hasil resolve (setelah symlink) wajib berada di dalam direktori file INI top-level.
+// Mengembalikan "" jika target adalah file top-level yang sudah dibaca terpisah.
+func resolveInclude(p, curDir string, ctx *iniLoadCtx) (string, error) {
+	if p == "" {
+		return "", errors.New("include directive without path")
+	}
+	var candidates []string
+	if filepath.IsAbs(p) {
+		candidates = []string{p}
+	} else {
+		candidates = []string{filepath.Join(curDir, p), p}
+	}
+
+	var chosen string
+	for _, cand := range candidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			chosen = cand
+			break
 		}
 	}
+	if chosen == "" {
+		return "", fmt.Errorf("include file %q not found", p)
+	}
 
-	return false
+	canon, err := canonicalPath(chosen)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(ctx.baseDir, canon)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("include path %q escapes config directory %s", p, ctx.baseDir)
+	}
+	if _, ok := ctx.topLevel[canon]; ok {
+		return "", nil
+	}
+	return chosen, nil
 }
 
-// Membaca file JSON dan flatten ke storage
-func (f *File) ReadJSON(c *Config) error {
-	data, err := os.ReadFile(f.filename)
+func unquote(s string) string {
+	if len(s) >= 2 && (s[0] == '"' && s[len(s)-1] == '"' || s[0] == '\'' && s[len(s)-1] == '\'') {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+// parseIniValue memproses bagian kanan `key = value`:
+//   - nilai dalam tanda kutip ganda dipertahankan utuh (termasuk `#` atau `//` di dalamnya),
+//   - komentar inline (`#` atau `//` yang didahului whitespace) dibuang untuk nilai tanpa kutip.
+func parseIniValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if len(val) >= 2 && val[0] == '"' {
+		for j := 1; j < len(val); j++ {
+			if val[j] != '"' {
+				continue
+			}
+			rest := val[j+1:]
+			trimmed := strings.TrimLeft(rest, " \t")
+			if trimmed == "" || (len(trimmed) < len(rest) && isCommentStart(trimmed)) {
+				return val[1:j]
+			}
+		}
+	}
+	if isCommentStart(val) {
+		return ""
+	}
+	for i := 0; i < len(val); i++ {
+		if (val[i] == ' ' || val[i] == '\t') && isCommentStart(strings.TrimLeft(val[i:], " \t")) {
+			return strings.TrimSpace(val[:i])
+		}
+	}
+	return val
+}
+
+func isCommentStart(s string) bool {
+	return strings.HasPrefix(s, "#") || strings.HasPrefix(s, "//")
+}
+
+// readJSONFile membaca file JSON dengan json.Number agar angka tidak berubah
+// menjadi notasi ilmiah / kehilangan presisi.
+func readJSONFile(path string, out *flatData) error {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
 
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var m map[string]interface{}
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
+		if err == io.EOF {
+			return errors.New("empty JSON document")
+		}
 		return err
 	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("invalid JSON: unexpected data after top-level value")
+	}
+	if m == nil {
+		return errors.New("invalid JSON: top-level value must be an object")
+	}
 
-	flattenJSON("", m, c.storage)
+	flattenJSONInto("", m, out)
 	return nil
 }
 
-func flattenJSON(prefix string, m map[string]interface{}, storage map[string]string) {
+func flattenJSONInto(prefix string, m map[string]interface{}, out *flatData) {
 	for k, v := range m {
 		key := k
 		if prefix != "" {
 			key = prefix + "." + k
 		}
-		switch val := v.(type) {
-		case map[string]interface{}:
-			flattenJSON(key, val, storage)
-		case []interface{}:
-			for i, item := range val {
-				arrKey := fmt.Sprintf("%s.%d", key, i)
-				switch itemVal := item.(type) {
-				case map[string]interface{}:
-					flattenJSON(arrKey, itemVal, storage)
-				case []interface{}:
-					// Nested array, flatten recursively
-					flattenJSON(arrKey, map[string]interface{}{"": itemVal}, storage)
-				default:
-					storage[arrKey] = fmt.Sprintf("%v", itemVal)
-				}
-			}
-		default:
-			storage[key] = fmt.Sprintf("%v", val)
+		flattenJSONValue(key, v, out, false)
+	}
+}
+
+// flattenJSONValue mem-flatten satu nilai JSON ke key `key`.
+// Nilai null pada field object dihapus (dianggap tidak di-set); null di dalam array
+// disimpan sebagai string kosong agar index elemen tetap berurutan.
+func flattenJSONValue(key string, v interface{}, out *flatData, inArray bool) {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		out.objects = append(out.objects, key)
+		flattenJSONInto(key, val, out)
+	case []interface{}:
+		out.replace = append(out.replace, key)
+		for i, item := range val {
+			flattenJSONValue(key+"."+strconv.Itoa(i), item, out, true)
 		}
+	case nil:
+		out.replace = append(out.replace, key)
+		if inArray {
+			out.values[key] = ""
+		}
+	default:
+		out.replace = append(out.replace, key)
+		out.values[key] = jsonScalarString(val)
+	}
+}
+
+// jsonScalarString mengubah scalar JSON ke string tanpa notasi ilmiah.
+func jsonScalarString(v interface{}) string {
+	switch val := v.(type) {
+	case string:
+		return val
+	case bool:
+		return strconv.FormatBool(val)
+	case json.Number:
+		s := val.String()
+		if !strings.ContainsAny(s, ".eE") {
+			return s // integer literal: simpan persis (tanpa kehilangan presisi)
+		}
+		if f, err := val.Float64(); err == nil {
+			return strconv.FormatFloat(f, 'f', -1, 64)
+		}
+		return s
+	case float64:
+		return strconv.FormatFloat(val, 'f', -1, 64)
+	default:
+		return fmt.Sprintf("%v", val)
 	}
 }
