@@ -26,6 +26,9 @@ const (
 
 	// maxIncludeDepth membatasi kedalaman direktif `include` INI bersarang.
 	maxIncludeDepth = 10
+	// maxIncludeFiles membatasi jumlah total file INI (termasuk file utama) yang dimuat
+	// dalam satu operasi load sebuah file top-level.
+	maxIncludeFiles = 256
 )
 
 // Regex dikompilasi sekali di level package (bukan setiap pemanggilan ReadIni).
@@ -180,6 +183,7 @@ type iniLoadCtx struct {
 	roots    []string            // direktori yang diizinkan untuk include (kanonis): direktori file INI utama dan, bila file utama symlink, direktori targetnya
 	stack    []string            // path kanonis file yang sedang di-parse (deteksi siklus)
 	topLevel map[string]struct{} // path kanonis file top-level (include ke file ini di-skip)
+	loaded   map[string]struct{} // path kanonis file yang sudah dimuat; setiap file hanya dimuat sekali
 }
 
 func readIniTop(path string, topLevel map[string]struct{}, out *flatData) error {
@@ -216,6 +220,18 @@ func readIniFile(path string, ctx *iniLoadCtx, out *flatData) error {
 	if len(ctx.stack) > maxIncludeDepth {
 		return fmt.Errorf("include depth exceeds limit of %d at %s", maxIncludeDepth, path)
 	}
+	// Setiap file hanya dimuat sekali per load: mencegah ledakan fan-out pada DAG include
+	// (mis. 10 file yang masing-masing meng-include file berikutnya 10 kali = 10^10 pembacaan).
+	if ctx.loaded == nil {
+		ctx.loaded = make(map[string]struct{})
+	}
+	if _, done := ctx.loaded[canon]; done {
+		return nil
+	}
+	if len(ctx.loaded) >= maxIncludeFiles {
+		return fmt.Errorf("include file count exceeds limit of %d at %s", maxIncludeFiles, path)
+	}
+	ctx.loaded[canon] = struct{}{}
 	ctx.stack = append(ctx.stack, canon)
 	defer func() { ctx.stack = ctx.stack[:len(ctx.stack)-1] }()
 

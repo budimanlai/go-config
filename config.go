@@ -29,7 +29,11 @@ type Config struct {
 	cbMu      sync.Mutex // State dispatcher callback onReload
 	cbRunning bool
 	cbPending bool
-	closed    bool // true setelah Close (sampai Open berikutnya): callback onReload tidak di-dispatch
+	closed    bool // true setelah Close (sampai Open berikutnya): callback onReload/onError tidak di-dispatch
+
+	errMu      sync.Mutex // Antrean dispatcher callback onError
+	errQueue   []error
+	errRunning bool
 }
 
 // SetOnReload untuk mendaftarkan callback yang akan dipanggil setelah reload berhasil.
@@ -60,28 +64,52 @@ func (c *Config) Open(file ...string) error {
 	files := append([]string(nil), file...)
 
 	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
 	next, err := loadFiles(files)
 	if err != nil {
-		c.loadMu.Unlock()
 		return err
 	}
+
+	// Siapkan watcher untuk file baru SEBELUM mengganti storage/file: jika gagal, Open
+	// mengembalikan error dan state lama (storage, file, watcher) tetap utuh.
+	c.watchMu.Lock()
+	c.mu.RLock()
+	fw := c.watcher
+	c.mu.RUnlock()
+	var started *fileWatcher
+	if fw != nil {
+		err = fw.setTargets(files)
+	} else {
+		started, err = newFileWatcher(files)
+	}
+	if err != nil {
+		c.watchMu.Unlock()
+		return err
+	}
+
 	c.mu.Lock()
 	c.storage = next
 	c.file = files
+	if started != nil {
+		c.watcher = started
+	}
 	c.mu.Unlock()
-	c.loadMu.Unlock()
 
 	c.cbMu.Lock()
 	c.closed = false
 	c.cbMu.Unlock()
+
+	if started != nil {
+		go c.runWatcher(started)
+	}
+	c.watchMu.Unlock()
 
 	c.typeCacheMu.Lock()
 	if c.typeCache == nil {
 		c.typeCache = make(map[reflect.Type]*typeNode)
 	}
 	c.typeCacheMu.Unlock()
-
-	return c.WatchAndReload()
+	return nil
 }
 
 // GetString retrieves a string property from the configuration.
@@ -223,7 +251,15 @@ func (c *Config) WatchAndReload() error {
 	if fw != nil {
 		return fw.setTargets(files)
 	}
-	return c.startWatcherLocked(files)
+	fw, err := newFileWatcher(files)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.watcher = fw
+	c.mu.Unlock()
+	go c.runWatcher(fw)
+	return nil
 }
 
 func (c *Config) GetArrayString(prefix string) []string {
